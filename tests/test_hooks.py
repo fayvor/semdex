@@ -114,7 +114,7 @@ def test_the_external_repos_hook_indexes_the_external_repo_from_the_controller(t
     record = tmp_path / "record.txt"
     _stand_in(tmp_path / "bin", record)
     got = _run_hook(external / ".git" / "hooks" / "post-commit", external, tmp_path / "bin", record)
-    assert got == [str(controller.resolve()), "index", str(external.resolve())], \
+    assert got == [str(controller.resolve()), "index", "--no-wait", str(external.resolve())], \
         "started in the controller, told to index the external repo (never the controller itself)"
 
 
@@ -129,7 +129,7 @@ def test_the_external_repos_hook_names_the_same_repo_from_one_of_its_worktrees(t
     record = tmp_path / "record.txt"
     _stand_in(tmp_path / "bin", record)
     got = _run_hook(external / ".git" / "hooks" / "post-commit", worktree, tmp_path / "bin", record)
-    assert got == [str(controller.resolve()), "index", str(external.resolve())]
+    assert got == [str(controller.resolve()), "index", "--no-wait", str(external.resolve())]
 
 
 def test_the_main_projects_hook_asks_for_an_incremental_index_and_names_no_files(tmp_path):
@@ -166,7 +166,7 @@ def test_a_path_with_a_space_or_a_quote_is_passed_whole(tmp_path):
     record = tmp_path / "record.txt"
     _stand_in(tmp_path / "bin", record)
     got = _run_hook(external / ".git" / "hooks" / "post-commit", external, tmp_path / "bin", record)
-    assert got == [str(controller.resolve()), "index", str(external.resolve())]
+    assert got == [str(controller.resolve()), "index", "--no-wait", str(external.resolve())]
 
 
 # --- From a real commit, in a real linked worktree (pre-push review, 2026-12-16) ----------------------------------
@@ -213,7 +213,7 @@ def test_a_commit_in_a_linked_worktree_starts_semdex_with_no_git_repository_in_i
         time.sleep(0.05)
     got = record.read_text().split("\n")[:-1]
     at = got.index("---")
-    assert got[:at] == [str(controller.resolve()), "index", str(external.resolve())]
+    assert got[:at] == [str(controller.resolve()), "index", "--no-wait", str(external.resolve())]
     leaked = [line.split("=")[0] for line in got[at + 1:]]
     for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX"):
         assert name not in leaked, f"{name} reached semdex: {got[at + 1:]}"

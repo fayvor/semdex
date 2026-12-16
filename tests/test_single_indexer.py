@@ -564,3 +564,261 @@ def test_init_judges_its_own_index_not_a_pass_run_for_the_flag(tmp_path, monkeyp
     out = invoke("init")
     assert out.exit_code == 0, out.output
     assert len(rec.calls) == 2 and installed == [1]
+
+
+# ---- what the final review found (2026-12-16) ----
+
+def _git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=True)
+
+
+def _repo(path):
+    path.mkdir()
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "x@y.z")
+    _git(path, "config", "user.name", "X")
+    return path
+
+
+def test_a_commit_made_during_a_pass_is_indexed_by_the_next_pass(tmp_path, monkeypatch):
+    """End to end, with the real indexer: a pass records as indexed the commit it read when it started, not HEAD at
+    its end. Otherwise a commit made during the pass is marked indexed without being read, and the extra pass the
+    flag asks for finds nothing to do (the review reproduced exactly that)."""
+    import semdex.indexer as ix
+    from semdex.config import SemdexConfig
+    from semdex.git import GitState, get_current_commit
+    root = _repo(tmp_path / "proj")
+    (root / "a.py").write_text("def a():\n    return 1\n")
+    _git(root, "add", "a.py")
+    _git(root, "commit", "-qm", "c0")
+    config = SemdexConfig(project_root=root)
+    config.ensure_dirs()
+    ix.index_project(root, config)                   # the index is current at c0
+    (root / "c.py").write_text("def c():\n    return 3\n")
+    _git(root, "add", "c.py")
+    _git(root, "commit", "-qm", "c1")
+    c1 = get_current_commit(root)
+    real = ix.LocalEmbedder
+    state = {"done": False}
+
+    class CommitsDuringThePass(real):
+        def encode(self, texts):
+            if not state["done"]:                    # a commit lands while the pass runs
+                state["done"] = True
+                (root / "b.py").write_text("def b():\n    return 2\n")
+                _git(root, "add", "b.py")
+                _git(root, "commit", "-qm", "c2")
+            return super().encode(texts)
+    monkeypatch.setattr(ix, "LocalEmbedder", CommitsDuringThePass)
+    ix.index_project(root, config)
+    assert state["done"], "the pass embedded something, so the commit landed during it"
+    recorded = GitState(config.state_path).get_commit(str(root.resolve()))
+    assert recorded == c1, "the commit the pass started from, not the one made during it"
+    monkeypatch.setattr(ix, "LocalEmbedder", real)
+    second = ix.index_project(root, config)
+    assert second["files_indexed"] == 1, "the next pass indexes b.py"
+
+
+def test_importing_the_cli_loads_no_heavy_module(tmp_path):
+    """Every hook run imports the CLI before it tries the lock, and most of them only stand aside: the import must
+    not load the embedding model, the vector store or the MCP server (about 195 MB before this was fixed)."""
+    code = ("import sys, semdex.cli; "
+            "print(','.join(m for m in ('fastembed', 'onnxruntime', 'lancedb', 'mcp', 'semdex.indexer', "
+            "'semdex.store', 'semdex.server') if m in sys.modules))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                         env={"PYTHONPATH": str(Path(cli.__file__).resolve().parents[1]), "PATH": "/usr/bin:/bin",
+                              "HOME": str(tmp_path)})
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "", f"loaded at import: {out.stdout.strip()}"
+
+
+def test_no_wait_stands_aside_for_an_explicit_target(tmp_path, monkeypatch):
+    """The external-repo hook passes --no-wait: a rebase there must not leave one waiting process per commit. The
+    repo's next commit indexes what this one skipped (the index diffs from the last commit it recorded)."""
+    root, d = project(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(root)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: None)
+    held = lock.acquire(d)
+    try:
+        busy = invoke("index", "--no-wait", str(other))
+    finally:
+        lock.release(held)
+    assert busy.exit_code == 0 and rec.calls == []
+    assert "another" in busy.output.lower()
+    assert not lock.again(d), "no flag: the flag asks for the project, not this repo"
+    free_run = invoke("index", "--no-wait", str(other))
+    assert free_run.exit_code == 0 and [c["target_dir"] for c in rec.calls] == [other.resolve()]
+
+
+def test_init_interrupted_during_a_further_pass_exits_130_and_installs_nothing(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    lock.ask_again(d)
+    rec = Recorder(result=lambda n: stats(interrupted=(n == 2)))
+    monkeypatch.setattr(cli, "index_project", rec)
+    installed = []
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: installed.append(1))
+    monkeypatch.setattr(cli, "_install_skill", lambda: False)
+    result = invoke("init")
+    assert result.exit_code == 130
+    assert len(rec.calls) == 2 and installed == []
+
+
+def test_a_symlinked_lock_file_is_refused_and_its_target_never_created(tmp_path, monkeypatch):
+    """A repository could ship .claude/semdex/index.lock -> ../../.git/index.lock: opening it with a create flag would
+    make an empty .git/index.lock, and git would then refuse every write to that repository."""
+    root, d = project(tmp_path)
+    target = root / ".git" / "index.lock"
+    os.symlink(Path("..") / ".." / ".git" / "index.lock", d / lock.LOCK_NAME)
+    with pytest.raises(lock.UnsafeLock):
+        lock.acquire(d)
+    assert not target.exists()
+    monkeypatch.chdir(root)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    result = invoke("index")
+    assert result.exit_code == 1 and "index.lock" in result.output
+    assert rec.calls == [] and not target.exists()
+
+
+def test_a_fifo_or_a_socket_in_place_of_the_flag_neither_hangs_nor_fails(tmp_path, monkeypatch):
+    import socket
+    for kind in ("fifo", "socket"):
+        (tmp_path / kind).mkdir()
+        root, d = project(tmp_path / kind)
+        path = d / lock.AGAIN
+        if kind == "fifo":
+            os.mkfifo(path)
+        else:
+            s = socket.socket(socket.AF_UNIX)
+            here = os.getcwd()
+            os.chdir(d)
+            try:
+                s.bind(lock.AGAIN)                   # a relative name: AF_UNIX paths are short on macOS
+            finally:
+                os.chdir(here)
+        try:
+            assert not lock.again(d)
+            lock.ask_again(d)                        # returns at once
+            monkeypatch.chdir(root)
+            rec = Recorder()
+            monkeypatch.setattr(cli, "index_project", rec)
+            result = invoke("index")
+            assert result.exception is None or isinstance(result.exception, SystemExit), (kind, result.exception)
+            assert result.exit_code == 0, (kind, result.output)
+            assert len(rec.calls) == 1, kind
+        finally:
+            if kind == "socket":
+                s.close()
+
+
+def test_a_flag_that_cannot_be_cleared_ends_the_passes_and_spares_init(tmp_path, monkeypatch):
+    """os.unlink can fail (a read-only directory, a swap for a directory). The indexer must end, and init, whose
+    own index succeeded, still installs its hook."""
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    lock.ask_again(d)
+    real_unlink = os.unlink
+
+    def refuse(path, *a, **k):
+        if str(path).endswith(lock.AGAIN):
+            raise PermissionError(1, "Operation not permitted", str(path))
+        return real_unlink(path, *a, **k)
+    monkeypatch.setattr(lock.os, "unlink", refuse)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    installed = []
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: installed.append(1))
+    monkeypatch.setattr(cli, "_install_skill", lambda: False)
+    result = invoke("init")
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 0, result.output
+    assert installed == [1]
+    assert len(rec.calls) <= lock.MAX_PASSES
+    result = invoke("index")
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 0
+
+
+@pytest.mark.parametrize("args", [["index", "--force"], ["init"]])
+def test_a_base_exception_out_of_an_own_pass_releases_the_lock(tmp_path, monkeypatch, args):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+
+    def dies(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "index_project", dies)
+    monkeypatch.setattr(cli, "_install_skill", lambda: False)
+    real_release, released = lock.release, []
+    monkeypatch.setattr(cli.lock, "release", lambda h: (released.append(1), real_release(h)))
+    CliRunner().invoke(cli.cli, args)
+    assert released, "released by the command itself, not only by the process exiting"
+    free(d)
+
+
+def test_an_own_pass_counts_toward_the_bound(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(lock, "MAX_PASSES", 3)
+    rec = Recorder(during=lambda n: lock.ask_again(d))
+    monkeypatch.setattr(cli, "index_project", rec)
+    result = invoke("index", "--force")
+    assert result.exit_code == 0, result.output
+    assert len(rec.calls) == 3, "the forced pass and two for the flag: three in all"
+
+
+def test_when_another_indexer_takes_the_lock_after_the_release_the_flag_is_left_to_it(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    real_release, other = lock.release, {}
+
+    def release(handle):
+        real_release(handle)
+        if "held" not in other:
+            lock.ask_again(d)                        # a commit lands, and its indexer takes the lock first
+            other["held"] = lock.acquire(d)
+    monkeypatch.setattr(cli.lock, "release", release)
+    try:
+        result = invoke("index")
+    finally:
+        if other.get("held") is not None:
+            real_release(other["held"])
+    assert result.exit_code == 0, result.output
+    assert len(rec.calls) == 1, "it did not run the other's pass"
+    assert lock.again(d), "the flag is left for the indexer that holds the lock"
+
+
+def test_four_real_processes_never_overlap_and_leave_no_flag_unserved(tmp_path):
+    """The protocol across real processes: four `semdex index` started together, each pass a short sleep in place of
+    the indexer. No two passes overlap, and when all four have exited no flag is left."""
+    root, d = project(tmp_path)
+    log = tmp_path / "log.txt"
+    script = textwrap.dedent(f"""
+        import time, sys
+        import semdex.cli as cli
+        def fake(*a, **k):
+            with open({str(log)!r}, "a") as f:
+                f.write("start\\n"); f.flush(); time.sleep(0.4); f.write("end\\n")
+            return {{"files_discovered": 0, "files_indexed": 0, "chunks_created": 0}}
+        cli.index_project = fake
+        try:
+            cli.cli(["index"], standalone_mode=False)
+        except SystemExit:
+            pass
+    """)
+    env = {"PYTHONPATH": str(Path(cli.__file__).resolve().parents[1]), "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    procs = [subprocess.Popen([sys.executable, "-c", script], cwd=root, env=env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) for _ in range(4)]
+    for p in procs:
+        assert p.wait(timeout=60) == 0
+    lines = log.read_text().split()
+    assert lines and lines == ["start", "end"] * (len(lines) // 2), f"passes overlapped: {lines}"
+    assert 1 <= len(lines) // 2 <= 4
+    assert not lock.again(d), "every flag was served"

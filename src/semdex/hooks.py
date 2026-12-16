@@ -21,7 +21,10 @@ def _make_hook_script(controller_dir: Path | None = None, repo_root: Path | None
 
     Both hooks start the indexer in the background at low priority. `semdex index`
     lets one indexer run per index at a time (semdex.lock), so a rebase that fires
-    the hook once per commit runs one indexer, not one per commit.
+    the hook once per commit runs one indexer, not one per commit: the main hook's
+    runs that find the lock held ask the running indexer for another pass and exit;
+    the external hook's runs (--no-wait) exit, and the repository's next commit
+    indexes what they skipped.
 
     The indexer runs in a subshell whose output goes to the hook log and whose input
     is /dev/null: it holds none of the hook's pipes, so a caller that captures a
@@ -42,7 +45,7 @@ def _make_hook_script(controller_dir: Path | None = None, repo_root: Path | None
         return f"""{HOOK_MARKER}
 # Re-index this external repo in the controller project's semdex
 if [ -d {log_dir} ]; then
-  ( {_UNSET_GIT}; cd {controller} && exec nice -n 10 semdex index {repo} ) >> {log} 2>&1 < /dev/null &
+  ( {_UNSET_GIT}; cd {controller} && exec nice -n 10 semdex index --no-wait {repo} ) >> {log} 2>&1 < /dev/null &
 fi
 {HOOK_END_MARKER}"""
     else:

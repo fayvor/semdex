@@ -22,6 +22,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import stat
 import time
 from pathlib import Path
 
@@ -31,11 +32,32 @@ MAX_PASSES = 20         # incremental passes one indexer makes for the flag befo
 FORCE_WAIT = 1800       # seconds an explicit, forced or initial index waits for a running one before it gives up
 
 
+class UnsafeLock(OSError):
+    """index.lock is not a regular file of semdex's own (a symlink, a FIFO, a directory)."""
+
+
+class StuckFlag(OSError):
+    """index.again is set and cannot be cleared."""
+
+
 def acquire(semdex_dir: Path):
-    """The open lock file when this process now holds the index lock, None when another indexer holds it. Any other
+    """The open lock file when this process now holds the index lock, None when another indexer holds it. The lock
+    file is opened without following a symlink and must be a regular file (UnsafeLock otherwise): a repository could
+    ship index.lock as a link to, say, its .git/index.lock, which opening with a create flag would make. Any other
     failure to lock is raised: it is not a reason to stand aside."""
     semdex_dir.mkdir(parents=True, exist_ok=True)
-    handle = open(semdex_dir / LOCK_NAME, "a+")
+    path = semdex_dir / LOCK_NAME
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP):
+            raise UnsafeLock(f"{path} is not a regular file (a symlink, a directory or a special file): semdex will "
+                             "not use it as its lock") from e
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise UnsafeLock(f"{path} is not a regular file: semdex will not use it as its lock")
+    handle = os.fdopen(fd, "a+")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -69,31 +91,37 @@ def release(handle) -> None:
 
 
 def again(semdex_dir: Path) -> bool:
-    """Whether the flag is set: a file or a symlink by that name (a directory is not the flag)."""
-    path = semdex_dir / AGAIN
-    return path.is_symlink() or path.is_file()
+    """Whether the flag is set: a regular file or a symlink by that name. A directory, a FIFO or a socket is not the
+    flag, and is left alone."""
+    try:
+        mode = os.lstat(semdex_dir / AGAIN).st_mode
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(mode) or stat.S_ISLNK(mode)
 
 
 def ask_again(semdex_dir: Path) -> None:
-    """Set the flag. Never writes through a symlink: one already there already reads as set."""
+    """Set the flag, best effort. It never writes through a symlink, never opens anything already there (a FIFO would
+    block), and never raises: the caller's own pass, when it gets the lock, runs whether or not the flag is set."""
     path = semdex_dir / AGAIN
-    if again(semdex_dir):
-        return
+    if os.path.lexists(path):
+        return                                # set already, or something that is not ours
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError as e:
-        if e.errno in (errno.ELOOP, errno.EISDIR, errno.EEXIST):
-            return                            # a symlink (set already) or a directory (not ours): leave it
-        raise
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        return                                # made meanwhile by another process, or the directory is unwritable
     os.close(fd)
 
 
 def take_again(semdex_dir: Path) -> bool:
-    """Clear the flag: True when it was set. Removes only the name (a symlink's target is untouched)."""
+    """Clear the flag: True when it was set. Removes only the name (a symlink's target is untouched). Raises
+    StuckFlag when it is set and cannot be cleared, so a caller stops looking at it."""
     if not again(semdex_dir):
         return False
     try:
         os.unlink(semdex_dir / AGAIN)
     except FileNotFoundError:
         return False                          # another process cleared it meanwhile
+    except OSError as e:
+        raise StuckFlag(f"{semdex_dir / AGAIN} is set and cannot be cleared: {e}") from e
     return True

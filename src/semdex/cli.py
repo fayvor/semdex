@@ -10,9 +10,25 @@ import click
 from semdex import lock
 from semdex.config import SemdexConfig
 from semdex.hooks import install_hook, uninstall_hook
-from semdex.indexer import index_project
-from semdex.server import run_server
-from semdex.store import SemdexStore
+
+# The indexer, the vector store and the MCP server load the embedding model's runtime, lancedb and mcp (about 195 MB).
+# Every hook run imports this module before it tries the lock, and most of those runs only stand aside, so they are
+# imported where they are used.
+
+
+def index_project(*args, **kwargs):
+    from semdex.indexer import index_project as run
+    return run(*args, **kwargs)
+
+
+def run_server(*args, **kwargs):
+    from semdex.server import run_server as run
+    return run(*args, **kwargs)
+
+
+def SemdexStore(*args, **kwargs):
+    from semdex.store import SemdexStore as Store
+    return Store(*args, **kwargs)
 
 
 def _install_skill() -> bool:
@@ -115,10 +131,14 @@ def init(ctx):
 
     # Build initial index (one indexer at a time: beside a running one, this waits for it, at most 30 minutes)
     click.echo("Building initial index...")
-    own, rest = _own_then_again(root, config, "", False)   # judged on its own index
-    if own:
+    try:
+        own, rest = _own_then_again(root, config, "", False)   # judged on its own index
+    except lock.UnsafeLock as e:
+        click.echo(f"Error: {e}", err=True)
+        own, rest = 1, 0
+    if own or rest == 130:                    # its own index failed or was interrupted, or the user stopped it after
         click.echo("No hook was installed.", err=True)
-        ctx.exit(own)
+        ctx.exit(own or rest)
     if rest:
         click.echo("A further pass, run for commits made meanwhile, failed (above); the initial index is built.",
                    err=True)
@@ -208,15 +228,19 @@ def _again_passes(root: Path, config: SemdexConfig, held, passes: int) -> tuple[
     made). (worst exit code, passes made, None): the lock is always released when it returns."""
     code = 0
     try:
-        while True:
-            while passes < lock.MAX_PASSES and lock.take_again(config.semdex_dir):
-                passes += 1
-                c = _run_one(root, config, "", False)
-                code = max(code, c)
-                if c == 130:
-                    click.echo("Interrupted: stopping. A commit made meanwhile is indexed by the next indexer.",
-                               err=True)
-                    return code, passes, None
+        for _ in range(lock.MAX_PASSES):              # rounds of look, pass, release, look again: bounded too
+            try:
+                while passes < lock.MAX_PASSES and lock.take_again(config.semdex_dir):
+                    passes += 1
+                    c = _run_one(root, config, "", False)
+                    code = max(code, c)
+                    if c == 130:
+                        click.echo("Interrupted: stopping. A commit made meanwhile is indexed by the next indexer.",
+                                   err=True)
+                        return code, passes, None
+            except lock.StuckFlag as e:
+                click.echo(f"Warning: {e}; no further pass is run for it.", err=True)
+                return code, passes, None
             lock.release(held)
             held = None
             # a flag can land after the last look and before the release, set by a process that then found the lock
@@ -226,16 +250,23 @@ def _again_passes(root: Path, config: SemdexConfig, held, passes: int) -> tuple[
             held = lock.acquire(config.semdex_dir)
             if held is None:
                 return code, passes, None             # another indexer has it, and will see the flag
+        return code, passes, None
     finally:
         if held is not None:
             lock.release(held)
 
 
-def _own_then_again(root: Path, config: SemdexConfig, target: str, force: bool) -> tuple[int, int]:
+def _own_then_again(root: Path, config: SemdexConfig, target: str, force: bool,
+                    wait: bool = True) -> tuple[int, int]:
     """An explicit target, a forced index, or init: wait for the lock (at most lock.FORCE_WAIT), run this request,
     then any pass the flag asks for. (this request's exit code, the flag passes'.) A forced whole-project index
-    deletes the database before it rebuilds, so it never stands aside for another process to run later."""
+    deletes the database before it rebuilds, so it never stands aside for another process to run later. Without
+    `wait` (the external-repo hook's --no-wait), it stands aside instead when another indexer holds the lock: that
+    repository's next commit indexes what this one skipped, since an index diffs from the commit it last recorded."""
     held = lock.acquire(config.semdex_dir)
+    if held is None and not wait:
+        click.echo("Another semdex index is running for this project; this repository is indexed at its next commit.")
+        return 0, 0
     if held is None:
         click.echo("Waiting for the running semdex index to finish...")
         held = lock.wait_for(config.semdex_dir)
@@ -251,7 +282,7 @@ def _own_then_again(root: Path, config: SemdexConfig, target: str, force: bool) 
     if own == 130:
         lock.release(held)
         return own, 0
-    rest, _, _ = _again_passes(root, config, held, 0)
+    rest, _, _ = _again_passes(root, config, held, 1)   # its own pass counts toward the bound
     return own, rest
 
 
@@ -266,7 +297,10 @@ def _index(root: Path, config: SemdexConfig) -> int:
                    "pass.")
         return 0
     try:
-        lock.take_again(config.semdex_dir)           # this pass is the one it asked for
+        try:
+            lock.take_again(config.semdex_dir)       # this pass is the one it asked for
+        except lock.StuckFlag:
+            pass                                     # it runs anyway; _again_passes says the flag is stuck
         own = _run_one(root, config, "", False)
     except BaseException:
         lock.release(held)
@@ -282,8 +316,9 @@ def _index(root: Path, config: SemdexConfig) -> int:
 @cli.command()
 @click.argument("target", required=False)
 @click.option("--force", is_flag=True, help="Force re-index (bypass mtime checks or rebuild from scratch)")
+@click.option("--no-wait", is_flag=True, help="With a target: stand aside, rather than wait, when another index runs")
 @click.pass_context
-def index(ctx, target, force):
+def index(ctx, target, force, no_wait):
     """Build or rebuild the semantic index.
 
     At most one indexer runs for an index at a time. Without a target, one started while another runs asks the
@@ -305,9 +340,13 @@ def index(ctx, target, force):
             click.echo(f"Error: {target} is not a file or a directory", err=True)
             ctx.exit(1)
         request = str(path)
-    if not request and not force:
-        ctx.exit(_index(root, config))
-    own, rest = _own_then_again(root, config, request, force)
+    try:
+        if not request and not force:
+            ctx.exit(_index(root, config))
+        own, rest = _own_then_again(root, config, request, force, wait=not no_wait)
+    except lock.UnsafeLock as e:
+        click.echo(f"Error: {e}", err=True)
+        ctx.exit(1)
     ctx.exit(max(own, rest))
 
 

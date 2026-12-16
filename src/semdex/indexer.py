@@ -566,9 +566,10 @@ def index_project(
             # Mtime mode: scan for files no longer present (file_list exists in this path)
             files_deleted = _prune_deleted_files(file_list, store, source_dir, base_path)
 
-    # Update git state after successful indexing (not for specific file lists)
+    # Update git state after successful indexing (not for specific file lists). Record the commit read when the pass
+    # started, never HEAD as it is now: a commit made during the pass has not been read, and recording it would mark
+    # it indexed, so the next pass (which diffs from the recorded commit) would skip it.
     if not was_interrupted and not files:
-        current_commit = get_current_commit(git_root) if is_git_repo(git_root) else None
         if current_commit:
             git_state.set_commit(current_commit, source_dir)
             git_state.save()
