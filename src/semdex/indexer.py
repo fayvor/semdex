@@ -49,7 +49,8 @@ def _discover_via_git(root: Path, config: SemdexConfig) -> list[Path] | None:
             continue
 
         try:
-            if path.stat().st_size > config.max_file_size:
+            # a regular file only: git tracks symlinks, and one to a directory (or a dangling one) is no file to read
+            if not path.is_file() or path.stat().st_size > config.max_file_size:
                 continue
         except OSError:
             continue
@@ -406,10 +407,13 @@ def _index_sequential(
                 except ValueError:
                     rel_path = str(path)
 
+                try:
+                    chunks = chunk_file(path, threshold=config.chunk_threshold)
+                    mtime = path.stat().st_mtime
+                except OSError as e:          # one unreadable file must not fail the pass (it records no commit)
+                    click.echo(f"\nSkipping {rel_path}: {e}", err=True)
+                    continue
                 store.delete_by_file(rel_path)
-
-                chunks = chunk_file(path, threshold=config.chunk_threshold)
-                mtime = path.stat().st_mtime
 
                 file_chunks = []
                 for chunk in chunks:
@@ -677,7 +681,8 @@ def _get_changed_files_for_index(
             continue
 
         try:
-            if not path.exists():
+            # a regular file only: a tracked symlink to a directory once failed every pass from then on
+            if not path.is_file():
                 continue
             if path.stat().st_size > config.max_file_size:
                 continue
