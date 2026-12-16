@@ -115,10 +115,12 @@ def init(ctx):
 
     # Build initial index (one indexer at a time: beside a running one, this leaves its request and goes on)
     click.echo("Building initial index...")
-    code = _index_under_lock(root, config, "")
-    if code:
+    own, rest = _own_then_queue(root, config, "", False)   # judged on its own index, not on others waiting
+    if own:
         click.echo("The initial index failed; no hook was installed.", err=True)
-        ctx.exit(code)
+        ctx.exit(own)
+    if rest:
+        click.echo("Some waiting index requests failed (above); the project's own index is built.", err=True)
 
     # Install hook
     if (root / ".git").is_dir():
@@ -222,38 +224,45 @@ def _drain(root: Path, config: SemdexConfig) -> tuple[int, bool]:
     return code, True                                 # the bound: what still waits is the next indexer's
 
 
-def _forced(root: Path, config: SemdexConfig, target: str) -> int:
-    """A forced index: wait for any running indexer, then run this request forced; the exit code. A forced
-    whole-project index deletes the database before it rebuilds, so it is never queued for another process to run
-    later: it runs here or not at all."""
-    held = lock.acquire(config.semdex_dir)
-    if held is None:
-        click.echo("Waiting for the running semdex index to finish...")
-        held = lock.acquire(config.semdex_dir, wait=True)
+def _run_one(root: Path, config: SemdexConfig, target: str, force: bool) -> int:
+    """This process's own request, run now (the caller holds the lock): 0, 1 when it failed, 130 when interrupted."""
     try:
-        stats = _run_index(root, config, target, True)
+        stats = _run_index(root, config, target, force)
     except Exception as e:
         click.echo(f"Error indexing {target or 'the project'}: {e}", err=True)
         click.echo(traceback.format_exc(), err=True)
         return 1
-    finally:
-        lock.release(held)
     return 130 if stats.get("interrupted") else 0
 
 
-def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool = False) -> int:
-    """Run this request and every waiting one unless another indexer is running; the exit code.
+def _own_then_queue(root: Path, config: SemdexConfig, target: str, force: bool) -> tuple[int, int]:
+    """Wait for the lock (at most lock.FORCE_WAIT), run this request, then every waiting one: (this request's exit
+    code, the queue's). Used by a forced index, which is never queued (a forced whole-project index deletes the
+    database before it rebuilds, so it runs here or not at all), and by init, which judges its own index."""
+    held = lock.acquire(config.semdex_dir)
+    if held is None:
+        click.echo("Waiting for the running semdex index to finish...")
+        held = lock.wait_for(config.semdex_dir)
+        if held is None:
+            click.echo(f"Gave up waiting after {lock.FORCE_WAIT:g} s: another semdex index still holds the lock.",
+                       err=True)
+            return 1, 0
+    try:
+        own = _run_one(root, config, target, force)
+        rest = 0
+        if own != 130:
+            rest, stop = _drain(root, config)
+    finally:
+        lock.release(held)
+    if own != 130 and rest != 130 and lock.has_pending(config.semdex_dir):
+        rest = max(rest, _queue_loop(root, config))
+    return own, rest
 
-    At most one indexer runs for an index at a time (semdex.lock). An unforced request is left in the queue first;
-    when another indexer is running it will find it, because a holder looks for requests again after it lets go of
-    the lock, as the loop below does. A forced one waits for the lock instead (_forced), then drains the queue."""
+
+def _queue_loop(root: Path, config: SemdexConfig) -> int:
+    """Run the waiting requests unless another indexer is running; the worst exit code. Bounded: at most
+    lock.MAX_PASSES rounds of lock, drain, release, look again."""
     code = 0
-    if force:
-        code = _forced(root, config, target)
-        if code == 130 or not lock.has_pending(config.semdex_dir):
-            return code
-    else:
-        lock.add_pending(config.semdex_dir, target)
     for _ in range(lock.MAX_PASSES):
         held = lock.acquire(config.semdex_dir)
         if held is None:
@@ -270,6 +279,23 @@ def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool
         if stop or not lock.has_pending(config.semdex_dir):
             return code
     return code
+
+
+def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool = False) -> int:
+    """Run this request and every waiting one, unless another indexer is running; the worst exit code.
+
+    At most one indexer runs for an index at a time (semdex.lock). An unforced request is left in the queue first;
+    when another indexer is running it will find it, because a holder looks for requests again after it lets go of
+    the lock. A forced one is never queued: it waits for the lock instead (_own_then_queue)."""
+    if force:
+        own, rest = _own_then_queue(root, config, target, True)
+        return max(own, rest)
+    try:
+        lock.add_pending(config.semdex_dir, target)
+    except lock.UnsafeQueue as e:
+        click.echo(f"Error: {e}", err=True)
+        return 1
+    return _queue_loop(root, config)
 
 
 @cli.command()

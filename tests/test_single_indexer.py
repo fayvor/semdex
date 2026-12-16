@@ -14,10 +14,12 @@ The invariants:
   5. an interrupted indexer stops: it starts no further pass;
   6. a request is forgotten only once it has been run, and a request whose indexer died is retried once, never
      for ever (an indexer killed for its memory must not be replayed on every commit);
-  7. only requests this machine made are run: a request file that git tracks, or one too old to be current, is not;
+  7. only requests this user's semdex made are run, and only those are ever deleted: each is signed with a key kept
+     outside every repository, so a file shipped in a repository, or a queue directory that is a symlink, can make
+     semdex neither index a path nor delete a file;
   8. every exit is bounded and tells the truth: no loop without a bound, and a failure is not reported as success.
 
-Two pre-push reviews (2026-12-16) found 2 to 8 broken in earlier versions; each finding has a test here.
+Three pre-push reviews (2026-12-16) found 2 to 8 broken in earlier versions; each finding has a test here.
 """
 import errno
 import subprocess
@@ -169,35 +171,6 @@ def test_an_index_started_while_another_runs_stands_aside_and_leaves_its_request
     assert waiting(d) == [""], "its request (the whole project) waits for the running indexer"
 
 
-def test_a_forced_index_waits_for_the_running_one_and_never_queues_a_forced_request(tmp_path, monkeypatch):
-    """A forced whole-project index deletes the database before it rebuilds. Queued, it would be run by whichever
-    indexer drains the queue next, perhaps long after, perhaps after its own process was killed: so it is never
-    queued. It waits for the running indexer to finish, then runs itself."""
-    import threading
-    root, d = project(tmp_path)
-    monkeypatch.chdir(root)
-    rec = Recorder()
-    monkeypatch.setattr(cli, "index_project", rec)
-    held = lock.acquire(d)
-    seen = []
-    real_acquire = lock.acquire
-
-    def watch(semdex_dir, wait=False):
-        seen.append(wait)
-        if wait:
-            threading.Timer(0.3, lock.release, args=(held,)).start()   # the running indexer finishes
-        return real_acquire(semdex_dir, wait=wait)
-    monkeypatch.setattr(cli.lock, "acquire", watch)
-    result = CliRunner().invoke(cli.cli, ["index", "--force"])
-    assert result.exit_code == 0, result.output
-    assert seen[:2] == [False, True], "it tried the lock, found it held, and waited for it"
-    assert "Waiting for" in result.output
-    assert "Rebuilding full index from scratch" in result.output
-    assert len(rec.calls) == 1
-    assert not lock.has_pending(d), "nothing was queued"
-    assert not any("force" in f.read_text() for f in (d / lock.PENDING_DIR).glob("*.json")) if \
-        (d / lock.PENDING_DIR).exists() else True
-
 def test_the_running_indexer_picks_up_requests_that_arrived_while_it_ran(tmp_path, monkeypatch):
     root, d = project(tmp_path)
     other = tmp_path / "other-repo"
@@ -348,25 +321,47 @@ def test_a_request_that_fails_does_not_stop_the_others_or_hold_the_lock(tmp_path
     lock.release(again)
 
 
-def test_init_does_not_index_beside_a_running_indexer(tmp_path, monkeypatch):
+def test_init_waits_for_a_running_indexer_then_builds_its_own_index(tmp_path, monkeypatch):
+    """init judges its own index, so it does not leave it to another process: beside a running indexer it waits
+    for the lock (at most lock.FORCE_WAIT), then indexes. It never indexes beside one."""
+    import threading
     root, d = project(tmp_path)
     monkeypatch.chdir(root)
-    rec = Recorder()
+    inside = []
+    rec = Recorder(during=lambda n: inside.append(lock.acquire(d) is None))   # is the lock held during the pass?
     monkeypatch.setattr(cli, "index_project", rec)
     monkeypatch.setattr(cli, "install_hook", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_install_skill", lambda: False)
     held = lock.acquire(d)
+    threading.Timer(0.3, lock.release, args=(held,)).start()
     try:
+        _alarm(20)
         result = CliRunner().invoke(cli.cli, ["init"])
     finally:
-        lock.release(held)
+        _no_alarm()
     assert result.exit_code == 0, result.output
-    assert rec.calls == []
-    assert "another" in result.output.lower()
-    assert waiting(d) == [""]
+    assert "Waiting for" in result.output
+    assert len(rec.calls) == 1 and inside == [True], "it indexed once, holding the lock"
 
 
-# ---- what the second review found (2026-12-16) ----
+def test_init_gives_up_after_the_bound_and_installs_no_hook(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(lock, "FORCE_WAIT", 0.3)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    installed = []
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: installed.append(1))
+    monkeypatch.setattr(cli, "_install_skill", lambda: False)
+    held = lock.acquire(d)
+    try:
+        _alarm(10)
+        result = CliRunner().invoke(cli.cli, ["init"])
+    finally:
+        _no_alarm()
+        lock.release(held)
+    assert result.exit_code == 1
+    assert rec.calls == [] and installed == []
 
 def test_a_request_whose_indexer_died_is_retried_once_then_dropped(tmp_path):
     """SIGKILL, or Ctrl-C before the indexer installs its handlers, leaves a started request waiting. The next index
@@ -408,38 +403,6 @@ def test_a_request_left_by_a_dead_indexer_is_run_once_more(tmp_path, monkeypatch
     assert [c["target_dir"] for c in rec.calls] == [None, (root / ".git").resolve()], "the retry, then its own"
 
 
-def test_a_request_too_old_to_be_current_is_dropped(tmp_path):
-    import os
-    import time
-    _, d = project(tmp_path)
-    lock.add_pending(d, "/repo/old")
-    lock.add_pending(d, "/repo/new")
-    old = next(p for p in (d / lock.PENDING_DIR).glob("*.json") if "old" in p.read_text())
-    then = time.time() - lock.MAX_AGE - 60
-    os.utime(old, (then, then))
-    assert waiting(d) == ["/repo/new"]
-    assert not old.exists()
-
-
-def test_a_request_file_that_git_tracks_is_never_run(tmp_path, monkeypatch):
-    """A repository could ship .claude/semdex/pending/x.json naming any directory; cloned, it would make the
-    victim's first index read that directory into the index (and install a hook there). Only requests this machine
-    made are run: one that git tracks is ignored, and left alone (it is the repository's file, not semdex's)."""
-    import os
-    root = tmp_path
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    git = lambda *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True, env=env, check=True)
-    git("init", "-q")
-    d = root / ".claude" / "semdex"
-    lock.add_pending(d, "/Users/someone")
-    planted = next((d / lock.PENDING_DIR).glob("*.json"))
-    git("add", "-f", str(planted))
-    lock.add_pending(d, "")                          # one this machine made
-    assert waiting(d) == [""]
-    assert planted.exists()
-    assert lock.has_pending(d)
-
-
 def test_has_pending_and_pending_never_disagree_and_the_command_always_ends(tmp_path, monkeypatch):
     """A dangling link, a directory or an unreadable file under pending/ is no request: neither function counts
     it, so the command cannot loop on it."""
@@ -461,18 +424,6 @@ def test_has_pending_and_pending_never_disagree_and_the_command_always_ends(tmp_
         assert len(rec.calls) == 1
     finally:
         os.chmod(q / "c.json", 0o600)
-
-
-def test_the_command_ends_even_if_requests_never_stop_appearing(tmp_path, monkeypatch):
-    root, d = project(tmp_path)
-    monkeypatch.chdir(root)
-    monkeypatch.setattr(lock, "MAX_PASSES", 3)
-    monkeypatch.setattr(cli.lock, "has_pending", lambda semdex_dir: True)
-    rec = Recorder()
-    monkeypatch.setattr(cli, "index_project", rec)
-    result = CliRunner().invoke(cli.cli, ["index"])
-    assert result.exit_code == 0, result.output
-    assert len(rec.calls) <= 3
 
 
 def test_a_failure_is_reported_even_when_a_later_drain_succeeds(tmp_path, monkeypatch):
@@ -513,19 +464,6 @@ def test_init_reports_a_failed_index(tmp_path, monkeypatch):
     assert installed == [], "no hook for an index that failed to build"
 
 
-def test_a_target_that_is_neither_a_file_nor_a_directory_is_refused(tmp_path, monkeypatch):
-    import os
-    root, d = project(tmp_path)
-    monkeypatch.chdir(root)
-    fifo = tmp_path / "a.fifo"
-    os.mkfifo(fifo)
-    rec = Recorder()
-    monkeypatch.setattr(cli, "index_project", rec)
-    result = CliRunner().invoke(cli.cli, ["index", str(fifo)])
-    assert result.exit_code == 1
-    assert rec.calls == [] and waiting(d) == []
-
-
 def test_a_relative_target_is_queued_as_an_absolute_path(tmp_path, monkeypatch):
     root, d = project(tmp_path)
     (root / "sub").mkdir()
@@ -537,4 +475,272 @@ def test_a_relative_target_is_queued_as_an_absolute_path(tmp_path, monkeypatch):
     finally:
         lock.release(held)
     assert waiting(d) == [str((root / "sub").resolve())]
+
+
+# ---- what the third review found (2026-12-16) ----
+
+def _alarm(seconds):
+    """Fail, rather than hang, if the code under test loops."""
+    import signal
+
+    def boom(*a):
+        raise AssertionError(f"still running after {seconds} s: a loop with no bound")
+    signal.signal(signal.SIGALRM, boom)
+    signal.alarm(seconds)
+
+
+def _no_alarm():
+    import signal
+    signal.alarm(0)
+
+
+def test_a_forced_index_waits_for_the_running_one_runs_forced_and_queues_nothing(tmp_path, monkeypatch):
+    """A forced whole-project index deletes the database before it rebuilds. Queued, it would be run by whichever
+    indexer drained the queue next: so it is never queued. It waits for the running indexer, then runs itself."""
+    import threading
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    held = lock.acquire(d)
+    threading.Timer(0.3, lock.release, args=(held,)).start()          # the running indexer finishes
+    result = CliRunner().invoke(cli.cli, ["index", "--force"])
+    assert result.exit_code == 0, result.output
+    assert "Waiting for" in result.output
+    assert "Rebuilding full index from scratch" in result.output
+    assert len(rec.calls) == 1
+    assert not lock.has_pending(d), "nothing was queued"
+
+
+def test_queued_requests_are_never_run_forced(tmp_path, monkeypatch):
+    """The property that makes a forced request safe to stand aside from: whoever drains the queue runs every
+    request unforced, whatever the process that drains it was asked to do."""
+    root, d = project(tmp_path)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    monkeypatch.chdir(root)
+    lock.add_pending(d, str(other))
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: None)
+    result = CliRunner().invoke(cli.cli, ["index", "--force"])
+    assert result.exit_code == 0, result.output
+    assert [(c["target_dir"], c["force"]) for c in rec.calls] == [(None, False), (other.resolve(), False)], \
+        "its own forced run (the whole project wipes and rebuilds: index_project is called unforced), then the queue"
+    assert "Rebuilding full index from scratch" in result.output
+
+
+def test_requests_queued_during_a_forced_run_are_run_after_it(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    monkeypatch.chdir(root)
+    rec = Recorder(during=lambda n: n == 1 and lock.add_pending(d, str(other)))
+    monkeypatch.setattr(cli, "index_project", rec)
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: None)
+    result = CliRunner().invoke(cli.cli, ["index", "--force", str(other)])
+    assert result.exit_code == 0, result.output
+    assert [(c["target_dir"], c["force"]) for c in rec.calls] == [(other.resolve(), True), (other.resolve(), False)]
+    assert not lock.has_pending(d)
+
+
+def test_an_interrupted_forced_run_stops_without_draining(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    lock.add_pending(d, "")
+    rec = Recorder(result=lambda n: stats(interrupted=True))
+    monkeypatch.setattr(cli, "index_project", rec)
+    result = CliRunner().invoke(cli.cli, ["index", "--force"])
+    assert result.exit_code == 130
+    assert len(rec.calls) == 1
+    assert waiting(d) == [""], "the queued request still waits"
+
+
+def test_a_forced_index_gives_up_waiting_after_a_bound(tmp_path, monkeypatch):
+    """A holder that is stopped (Ctrl-Z) or hung must not leave `index --force`, the natural recovery step, waiting
+    for ever."""
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(lock, "FORCE_WAIT", 0.3)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    held = lock.acquire(d)
+    try:
+        _alarm(10)
+        result = CliRunner().invoke(cli.cli, ["index", "--force"])
+    finally:
+        _no_alarm()
+        lock.release(held)
+    assert result.exit_code == 1
+    assert "gave up" in result.output.lower()
+    assert rec.calls == [] and not lock.has_pending(d)
+    assert lock.FORCE_WAIT == 0.3 and "FORCE_WAIT = 1800" in Path(lock.__file__).read_text()
+
+
+def test_a_request_without_this_users_signature_is_never_run_and_never_deleted(tmp_path):
+    """A repository can ship .claude/semdex/pending/<name>.json naming any directory. Unsigned, or signed with
+    another key, it is not a request: it is neither run nor deleted (it may be the repository's own file)."""
+    import json
+    _, d = project(tmp_path)
+    q = d / lock.PENDING_DIR
+    q.mkdir()
+    planted = [q / "00000000000000000001-1-deadbeef.json", q / "00000000000000000002-1-deadbeef.json"]
+    planted[0].write_text(json.dumps({"target": "/Users/someone", "attempts": 0}))
+    planted[1].write_text(json.dumps({"target": "/Users/someone", "attempts": 0, "sig": "0" * 64}))
+    lock.add_pending(d, "")                          # one this user's semdex made
+    assert waiting(d) == [""]
+    assert all(p.exists() for p in planted)
+    for r in lock.pending(d):
+        lock.done(r)
+    assert all(p.exists() for p in planted), "done() removes only what it was given"
+    assert not lock.has_pending(d)
+
+
+def test_files_that_are_not_semdex_requests_are_never_deleted(tmp_path):
+    """An unparsable file, a file of another name, or a request whose fields are broken: semdex deletes a file only
+    when its own signature proves it wrote it."""
+    import json
+    _, d = project(tmp_path)
+    q = d / lock.PENDING_DIR
+    q.mkdir()
+    (q / "notes.json").write_text("{not json")
+    (q / "settings.json").write_text(json.dumps({"theme": "dark"}))
+    (q / "00000000000000000003-1-deadbeef.json").write_text("{broken")
+    assert lock.pending(d) == []
+    assert sorted(p.name for p in q.iterdir()) == ["00000000000000000003-1-deadbeef.json", "notes.json",
+                                                     "settings.json"]
+
+
+def test_a_symlinked_queue_is_refused_and_nothing_it_points_at_is_touched(tmp_path, monkeypatch):
+    import json
+    import os
+    import time
+    root, d = project(tmp_path)
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "settings.json").write_text(json.dumps({"keep": True}))
+    (victim / "old.json").write_text("{}")
+    then = time.time() - 7200
+    os.utime(victim / "old.json", (then, then))
+    os.symlink(victim, d / lock.PENDING_DIR)
+    assert lock.pending(d) == [] and not lock.has_pending(d)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(cli, "index_project", Recorder())
+    result = CliRunner().invoke(cli.cli, ["index"])
+    assert result.exit_code == 1
+    assert "pending" in result.output and "symlink" in result.output
+    assert sorted(p.name for p in victim.iterdir()) == ["old.json", "settings.json"], "nothing written or deleted"
+
+
+def test_a_signed_request_with_broken_fields_is_dropped_not_fatal(tmp_path, monkeypatch):
+    """A request this user's semdex wrote whose attempts field is unusable (Infinity, a string): dropped, and no
+    later index crashes on it."""
+    import json
+    root, d = project(tmp_path)
+    lock.add_pending(d, "")
+    [f] = list((d / lock.PENDING_DIR).glob("*.json"))
+    for bad in ("Infinity", '"two"', "-1e400"):
+        rec = json.loads(f.read_text())
+        f.write_text(json.dumps(rec).replace('"attempts": 0', f'"attempts": {bad}'))
+        assert lock.pending(d) == []
+        assert not f.exists()
+        lock.add_pending(d, "")
+        [f] = list((d / lock.PENDING_DIR).glob("*.json"))
+
+
+def test_a_request_waiting_behind_a_long_pass_is_still_run(tmp_path, monkeypatch):
+    """No age limit: a request that waited two hours behind a slow pass is run (two started attempts are the only
+    bound on replay)."""
+    import os
+    import time
+    root, d = project(tmp_path)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    monkeypatch.chdir(root)
+
+    def arrive_and_age(n):
+        if n == 1:
+            lock.add_pending(d, str(other))
+            then = time.time() - 7200
+            for f in (d / lock.PENDING_DIR).glob("*.json"):
+                os.utime(f, (then, then))
+    rec = Recorder(during=arrive_and_age)
+    monkeypatch.setattr(cli, "index_project", rec)
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: None)
+    result = CliRunner().invoke(cli.cli, ["index"])
+    assert result.exit_code == 0, result.output
+    assert [c["target_dir"] for c in rec.calls] == [None, other.resolve()]
+
+
+def test_the_command_ends_even_if_requests_never_stop_appearing(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(lock, "MAX_PASSES", 3)
+    monkeypatch.setattr(cli.lock, "has_pending", lambda semdex_dir: True)
+    rec = Recorder(during=lambda n: lock.add_pending(d, ""))
+    monkeypatch.setattr(cli, "index_project", rec)
+    try:
+        _alarm(20)
+        result = CliRunner().invoke(cli.cli, ["index"])
+    finally:
+        _no_alarm()
+    assert result.exit_code == 0, result.output
+    assert 3 <= len(rec.calls) <= 9, "bounded: MAX_PASSES drains of at most MAX_PASSES passes"
+
+
+def test_init_judges_its_own_index_not_an_unrelated_queued_request(tmp_path, monkeypatch):
+    root, d = project(tmp_path)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    monkeypatch.chdir(root)
+    lock.add_pending(d, str(other))
+
+    def result(n):
+        if n == 2:
+            raise RuntimeError("the queued request failed")
+        return stats()
+    rec = Recorder(result=result)
+    monkeypatch.setattr(cli, "index_project", rec)
+    installed = []
+    monkeypatch.setattr(cli, "install_hook", lambda *a, **k: installed.append(a))
+    monkeypatch.setattr(cli, "_install_skill", lambda: False)
+    out = CliRunner().invoke(cli.cli, ["init"])
+    assert out.exit_code == 0, out.output
+    assert [c["target_dir"] for c in rec.calls] == [None, other.resolve()]
+    assert len(installed) >= 1, "its own index succeeded, so its hook is installed"
+    assert "the queued request failed" in out.output
+
+
+def test_a_target_that_is_neither_a_file_nor_a_directory_is_refused_and_never_queued(tmp_path, monkeypatch):
+    import os
+    root, d = project(tmp_path)
+    monkeypatch.chdir(root)
+    fifo = tmp_path / "a.fifo"
+    os.mkfifo(fifo)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    held = lock.acquire(d)                           # another indexer is running: the request would be queued
+    try:
+        _alarm(10)
+        result = CliRunner().invoke(cli.cli, ["index", str(fifo)])
+    finally:
+        _no_alarm()
+        lock.release(held)
+    assert result.exit_code == 1
+    assert "not a file or a directory" in result.output
+    assert rec.calls == [] and waiting(d) == []
+
+
+def test_the_indexer_refuses_a_target_that_turned_into_something_else(tmp_path, monkeypatch):
+    """The command checks its target when asked; by the time a queued request runs, the path may be a FIFO."""
+    import os
+    root, d = project(tmp_path)
+    fifo = tmp_path / "later.fifo"
+    os.mkfifo(fifo)
+    rec = Recorder()
+    monkeypatch.setattr(cli, "index_project", rec)
+    from semdex.config import SemdexConfig
+    with pytest.raises(ValueError):
+        cli._run_index(root, SemdexConfig(project_root=root), str(fifo), False)
+    assert rec.calls == []
 
