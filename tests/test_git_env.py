@@ -56,6 +56,18 @@ def test_every_git_call_answers_for_the_repo_it_is_given(tmp_path, monkeypatch):
     assert sorted(p.name for p in found) == ["base.py", "mine.py"], "the files of the repo asked about"
 
 
+def test_is_git_repo_answers_for_the_directory_it_is_given(tmp_path, monkeypatch):
+    """With GIT_DIR naming a real repository, a plain directory would read as a repository; with GIT_DIR naming
+    nothing, a real one would read as none."""
+    mine, plain = tmp_path / "mine", tmp_path / "plain"
+    make_repo(mine, "mine.py")
+    plain.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(mine / ".git"))
+    assert not sgit.is_git_repo(plain)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "no-such-repo"))
+    assert sgit.is_git_repo(mine)
+
+
 def test_the_environment_semdex_gives_git_names_no_repository(monkeypatch):
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"):
         monkeypatch.setenv(name, "/somewhere/else")

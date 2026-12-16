@@ -100,7 +100,8 @@ def cli():
 
 
 @cli.command()
-def init():
+@click.pass_context
+def init(ctx):
     """Initialize semdex for the current project."""
     root = _find_project_root()
     config = SemdexConfig(project_root=root)
@@ -114,7 +115,10 @@ def init():
 
     # Build initial index (one indexer at a time: beside a running one, this leaves its request and goes on)
     click.echo("Building initial index...")
-    _index_under_lock(root, config, "", False)
+    code = _index_under_lock(root, config, "")
+    if code:
+        click.echo("The initial index failed; no hook was installed.", err=True)
+        ctx.exit(code)
 
     # Install hook
     if (root / ".git").is_dir():
@@ -162,9 +166,11 @@ def _run_index(root: Path, config: SemdexConfig, target: str, force: bool) -> di
             if (target_path / ".git").is_dir() and target_path != root:
                 install_hook(target_path, controller_dir=root)
                 click.echo(f"Installed hook in {target_path.name} -> {root}")
-        else:
+        elif target_path.is_file():
             click.echo(f"Indexing file: {target_path}")
             stats = index_project(root, config, files=[target_path], force=force)
+        else:
+            raise ValueError(f"{target} is not a file or a directory")
     else:
         # Full project, no force: smart indexing
         click.echo("Rebuilding full index...")
@@ -184,9 +190,11 @@ def _run_index(root: Path, config: SemdexConfig, target: str, force: bool) -> di
 def _drain(root: Path, config: SemdexConfig) -> tuple[int, bool]:
     """Run the waiting index requests while this process holds the lock: (exit code, whether to stop here).
 
-    Each request is forgotten once it has been run. One that cannot be run (its path is gone, or indexing it
-    fails) is reported and forgotten too, and the others still run. An interrupted pass stops the indexer at once:
-    the requests it did not reach stay waiting. After lock.MAX_PASSES passes it stops as well."""
+    Each request is marked started before it runs and forgotten once it has run. One that cannot be run (its path is
+    gone, or indexing it fails) is reported and forgotten, and the others still run. An interrupted pass stops the
+    indexer at once: the interrupted request and those it did not reach stay waiting. After lock.MAX_PASSES passes
+    it stops as well. A KeyboardInterrupt or SystemExit is not caught: the caller releases the lock, and the request
+    stays to be retried once (lock.MAX_ATTEMPTS)."""
     code = 0
     for _ in range(lock.MAX_PASSES):
         requests = lock.pending(config.semdex_dir)
@@ -197,42 +205,71 @@ def _drain(root: Path, config: SemdexConfig) -> tuple[int, bool]:
                 click.echo(f"Skipping {request.target}: it no longer exists", err=True)
                 lock.done(request)
                 continue
+            lock.start(request)
             try:
-                stats = _run_index(root, config, request.target, request.force)
+                stats = _run_index(root, config, request.target, False)
             except Exception as e:                    # this request cannot be run; the others can
                 click.echo(f"Error indexing {request.target or 'the project'}: {e}", err=True)
                 click.echo(traceback.format_exc(), err=True)
                 lock.done(request)
                 code = 1
                 continue
-            lock.done(request)
             if stats.get("interrupted"):
-                click.echo("Interrupted: stopping. Requests not reached stay waiting for the next index.", err=True)
+                click.echo("Interrupted: stopping. The interrupted request and any not reached stay waiting.",
+                           err=True)
                 return 130, True
+            lock.done(request)
     return code, True                                 # the bound: what still waits is the next indexer's
 
 
-def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool) -> int:
-    """Leave this request, then run every waiting request unless another indexer is running; the exit code.
+def _forced(root: Path, config: SemdexConfig, target: str) -> int:
+    """A forced index: wait for any running indexer, then run this request forced; the exit code. A forced
+    whole-project index deletes the database before it rebuilds, so it is never queued for another process to run
+    later: it runs here or not at all."""
+    held = lock.acquire(config.semdex_dir)
+    if held is None:
+        click.echo("Waiting for the running semdex index to finish...")
+        held = lock.acquire(config.semdex_dir, wait=True)
+    try:
+        stats = _run_index(root, config, target, True)
+    except Exception as e:
+        click.echo(f"Error indexing {target or 'the project'}: {e}", err=True)
+        click.echo(traceback.format_exc(), err=True)
+        return 1
+    finally:
+        lock.release(held)
+    return 130 if stats.get("interrupted") else 0
 
-    At most one indexer runs for an index at a time (semdex.lock). When another is running it will find this
-    request: a holder looks for requests again after it lets go of the lock, as the loop below does."""
-    lock.add_pending(config.semdex_dir, target, force)
+
+def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool = False) -> int:
+    """Run this request and every waiting one unless another indexer is running; the exit code.
+
+    At most one indexer runs for an index at a time (semdex.lock). An unforced request is left in the queue first;
+    when another indexer is running it will find it, because a holder looks for requests again after it lets go of
+    the lock, as the loop below does. A forced one waits for the lock instead (_forced), then drains the queue."""
     code = 0
-    while True:
+    if force:
+        code = _forced(root, config, target)
+        if code == 130 or not lock.has_pending(config.semdex_dir):
+            return code
+    else:
+        lock.add_pending(config.semdex_dir, target)
+    for _ in range(lock.MAX_PASSES):
         held = lock.acquire(config.semdex_dir)
         if held is None:
             click.echo("Another semdex index is running for this project; it will pick this request up when it "
                        "finishes its pass.")
             return code
         try:
-            code, stop = _drain(root, config)
+            c, stop = _drain(root, config)
         finally:
             lock.release(held)
+        code = max(code, c)
         # a request can land after the last look and before the release, from a process that then found the lock
         # held and stood aside: look once more now that the lock is free
         if stop or not lock.has_pending(config.semdex_dir):
             return code
+    return code
 
 
 @cli.command()
@@ -242,8 +279,9 @@ def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool
 def index(ctx, target, force):
     """Build or rebuild the semantic index.
 
-    At most one indexer runs for an index at a time. One started while another runs leaves its request (its target
-    and --force) for the running indexer, which picks it up before it exits, and stands aside.
+    At most one indexer runs for an index at a time. One started while another runs leaves its request for the
+    running indexer, which picks it up before it exits, and stands aside; with --force it waits for the running
+    indexer instead, then runs.
     """
     root = _find_project_root()
     config = SemdexConfig.load(root)
@@ -255,6 +293,9 @@ def index(ctx, target, force):
         path = Path(target).resolve()
         if not path.exists():                         # an error now, whether or not another indexer is running
             click.echo(f"Error: {target} not found", err=True)
+            ctx.exit(1)
+        if not (path.is_dir() or path.is_file()):     # a FIFO or a device would block the indexer on its read
+            click.echo(f"Error: {target} is not a file or a directory", err=True)
             ctx.exit(1)
         request = str(path)
     ctx.exit(_index_under_lock(root, config, request, force))

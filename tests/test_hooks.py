@@ -219,6 +219,40 @@ def test_a_commit_in_a_linked_worktree_starts_semdex_with_no_git_repository_in_i
         assert name not in leaked, f"{name} reached semdex: {got[at + 1:]}"
 
 
+def test_a_commit_in_a_linked_worktree_of_the_main_project_gives_semdex_no_git_repository(tmp_path):
+    """The main project's hook too: a worktree of the project commits, and semdex starts with none of git's
+    repository variables."""
+    project, worktree = tmp_path / "project", tmp_path / "project.wt"
+    project.mkdir()
+    _git(project, "init", "-q")
+    _git(project, "config", "user.email", "x@y.z")
+    _git(project, "config", "user.name", "X")
+    (project / "f").write_text("0\n")
+    _git(project, "add", "f")
+    _git(project, "commit", "-qm", "base")
+    _git(project, "worktree", "add", "-q", "-b", "side", str(worktree))
+    install_hook(project)
+    (worktree / ".claude" / "semdex").mkdir(parents=True)   # the hook runs in the worktree, which has an index here
+    record = tmp_path / "record.txt"
+    _recording_env(tmp_path / "bin", record)
+    (worktree / "g").write_text("1\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["PATH"] = f"{tmp_path / 'bin'}{os.pathsep}{env['PATH']}"
+    subprocess.run(["git", "-C", str(worktree), "add", "g"], env=env, check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(worktree), "commit", "-qm", "c"], env=env, check=True, capture_output=True,
+                   timeout=30)
+    for _ in range(100):
+        if record.exists():
+            break
+        time.sleep(0.05)
+    got = record.read_text().split("\n")[:-1]
+    at = got.index("---")
+    assert got[:at] == [str(worktree.resolve()), "index"]
+    leaked = [line.split("=")[0] for line in got[at + 1:]]
+    for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX"):
+        assert name not in leaked, f"{name} reached semdex: {got[at + 1:]}"
+
+
 def _slow(bin_dir: Path, seconds: int) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     exe = bin_dir / "semdex"
