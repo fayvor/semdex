@@ -6,6 +6,7 @@ from pathlib import Path
 
 HOOK_MARKER = "# --- semdex ---"
 HOOK_END_MARKER = "# --- semdex --- end"
+_UNSET_GIT = "unset $(git rev-parse --local-env-vars 2>/dev/null)"
 
 
 def _make_hook_script(controller_dir: Path | None = None, repo_root: Path | None = None) -> str:
@@ -21,6 +22,13 @@ def _make_hook_script(controller_dir: Path | None = None, repo_root: Path | None
     Both hooks start the indexer in the background at low priority. `semdex index`
     lets one indexer run per index at a time (semdex.lock), so a rebase that fires
     the hook once per commit runs one indexer, not one per commit.
+
+    The indexer runs in a subshell whose output goes to the hook log and whose input
+    is /dev/null: it holds none of the hook's pipes, so a caller that captures a
+    commit's output does not wait for it. The subshell first drops the variables git
+    exports to a hook (GIT_DIR, GIT_INDEX_FILE, ...), which would point semdex's own
+    git calls at the checkout that committed. Where the project has no
+    .claude/semdex, the hook does nothing and prints nothing.
     """
     if controller_dir:
         if repo_root is None:
@@ -29,16 +37,22 @@ def _make_hook_script(controller_dir: Path | None = None, repo_root: Path | None
         # read with $(pwd): after the cd, $(pwd) is the controller, and the hook indexed the whole controller.
         controller = shlex.quote(str(controller_dir.resolve()))
         repo = shlex.quote(str(repo_root.resolve()))
+        log_dir = shlex.quote(str(controller_dir.resolve() / ".claude" / "semdex"))
+        log = shlex.quote(str(controller_dir.resolve() / ".claude" / "semdex" / "hook.log"))
         return f"""{HOOK_MARKER}
 # Re-index this external repo in the controller project's semdex
-cd {controller} && nice -n 10 semdex index {repo} >> .claude/semdex/hook.log 2>&1 &
+if [ -d {log_dir} ]; then
+  ( {_UNSET_GIT}; cd {controller} && exec nice -n 10 semdex index {repo} ) >> {log} 2>&1 < /dev/null &
+fi
 {HOOK_END_MARKER}"""
     else:
         # Main project: `semdex index` with no target indexes what changed since the last indexed commit. (It took
         # $(git diff HEAD~1 --name-only) until 2026-12-16: `index` has one target, so a commit of two files failed.)
         return f"""{HOOK_MARKER}
 # Incremental re-index after commit
-nice -n 10 semdex index >> .claude/semdex/hook.log 2>&1 &
+if [ -d .claude/semdex ]; then
+  ( {_UNSET_GIT}; exec nice -n 10 semdex index ) >> .claude/semdex/hook.log 2>&1 < /dev/null &
+fi
 {HOOK_END_MARKER}"""
 
 

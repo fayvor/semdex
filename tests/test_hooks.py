@@ -167,3 +167,108 @@ def test_a_path_with_a_space_or_a_quote_is_passed_whole(tmp_path):
     _stand_in(tmp_path / "bin", record)
     got = _run_hook(external / ".git" / "hooks" / "post-commit", external, tmp_path / "bin", record)
     assert got == [str(controller.resolve()), "index", str(external.resolve())]
+
+
+# --- From a real commit, in a real linked worktree (pre-push review, 2026-12-16) ----------------------------------
+
+def _git(repo: Path, *args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=True)
+
+
+def _recording_env(bin_dir: Path, record: Path) -> None:
+    """A `semdex` that records its directory, its arguments, and every GIT_ variable it was started with."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    exe = bin_dir / "semdex"
+    exe.write_text('#!/bin/sh\n{ pwd -P; for a in "$@"; do echo "$a"; done; echo ---; env | grep "^GIT_" | sort; } '
+                   '> "%s.tmp" && mv "%s.tmp" "%s"\n' % (record, record, record))
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+
+def test_a_commit_in_a_linked_worktree_starts_semdex_with_no_git_repository_in_its_environment(tmp_path):
+    """git hands a hook GIT_DIR (the worktree's git directory) and GIT_INDEX_FILE. Passed on to semdex they would
+    make every git call it runs answer for that worktree instead of the repository it asks about."""
+    controller, external, worktree = tmp_path / "main-project", tmp_path / "external-repo", tmp_path / "external.wt"
+    (controller / ".claude" / "semdex").mkdir(parents=True)
+    external.mkdir()
+    _git(external, "init", "-q")
+    _git(external, "config", "user.email", "x@y.z")
+    _git(external, "config", "user.name", "X")
+    (external / "f").write_text("0\n")
+    _git(external, "add", "f")
+    _git(external, "commit", "-qm", "base")
+    _git(external, "worktree", "add", "-q", "-b", "side", str(worktree))
+    install_hook(external, controller_dir=controller)
+    record = tmp_path / "record.txt"
+    _recording_env(tmp_path / "bin", record)
+    (worktree / "g").write_text("1\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["PATH"] = f"{tmp_path / 'bin'}{os.pathsep}{env['PATH']}"
+    subprocess.run(["git", "-C", str(worktree), "add", "g"], env=env, check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(worktree), "commit", "-qm", "in the worktree"], env=env, check=True,
+                   capture_output=True, timeout=30)
+    for _ in range(100):
+        if record.exists():
+            break
+        time.sleep(0.05)
+    got = record.read_text().split("\n")[:-1]
+    at = got.index("---")
+    assert got[:at] == [str(controller.resolve()), "index", str(external.resolve())]
+    leaked = [line.split("=")[0] for line in got[at + 1:]]
+    for name in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX"):
+        assert name not in leaked, f"{name} reached semdex: {got[at + 1:]}"
+
+
+def _slow(bin_dir: Path, seconds: int) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    exe = bin_dir / "semdex"
+    exe.write_text(f"#!/bin/sh\nsleep {seconds}\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+
+
+def test_neither_hook_makes_a_caller_that_captures_its_output_wait_for_the_indexer(tmp_path):
+    """`git commit | tail`, or any tool that captures a commit's output, waits until every process holding the pipe
+    has closed it. The indexer runs in the background and must not hold the hook's stdout or stderr."""
+    controller, external = tmp_path / "main-project", tmp_path / "external-repo"
+    (controller / ".claude" / "semdex").mkdir(parents=True)
+    for repo in (controller, external):
+        (repo / ".git" / "hooks").mkdir(parents=True)
+    install_hook(controller)
+    install_hook(external, controller_dir=controller)
+    _slow(tmp_path / "bin", 4)
+    env = dict(os.environ, PATH=f"{tmp_path / 'bin'}{os.pathsep}/usr/bin:/bin")
+    for repo in (controller, external):
+        started = time.monotonic()
+        subprocess.run(["/bin/sh", str(repo / ".git" / "hooks" / "post-commit")], cwd=repo, env=env,
+                       capture_output=True, check=True, timeout=30)
+        assert time.monotonic() - started < 2.0, f"{repo.name}'s hook held the caller for the indexer's run"
+
+
+def test_a_hook_with_no_index_to_write_to_starts_nothing_and_says_nothing(tmp_path):
+    """A project with no .claude/semdex (never initialised, or a worktree of one): the hook is silent and starts no
+    indexer. It used to print "hook.log: No such file or directory" on every commit."""
+    controller, external = tmp_path / "main-project", tmp_path / "external-repo"
+    controller.mkdir()
+    for repo in (controller, external):
+        (repo / ".git" / "hooks").mkdir(parents=True)
+    install_hook(controller)
+    install_hook(external, controller_dir=controller)
+    record = tmp_path / "record.txt"
+    _stand_in(tmp_path / "bin", record)
+    env = dict(os.environ, PATH=f"{tmp_path / 'bin'}{os.pathsep}/usr/bin:/bin")
+    for repo in (controller, external):
+        out = subprocess.run(["/bin/sh", str(repo / ".git" / "hooks" / "post-commit")], cwd=repo, env=env,
+                             capture_output=True, text=True, timeout=30)
+        assert (out.returncode, out.stdout, out.stderr) == (0, "", ""), repo.name
+    time.sleep(0.3)
+    assert not record.exists(), "no indexer was started"
+
+
+def test_a_hook_on_a_machine_without_semdex_says_nothing_to_the_caller_and_does_not_fail(tmp_path):
+    project = tmp_path / "project"
+    (project / ".git" / "hooks").mkdir(parents=True)
+    (project / ".claude" / "semdex").mkdir(parents=True)
+    install_hook(project)
+    out = subprocess.run(["/bin/sh", str(project / ".git" / "hooks" / "post-commit")], cwd=project,
+                         env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
+    assert (out.returncode, out.stdout, out.stderr) == (0, "", "")

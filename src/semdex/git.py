@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -55,6 +56,22 @@ class GitState:
         self.set_commit(commit)
 
 
+# The variables that point git at a repository (`git rev-parse --local-env-vars`). git exports some of them to the
+# hooks it runs (GIT_DIR, GIT_INDEX_FILE; in a linked worktree GIT_DIR is that worktree's git directory), and a
+# process started from a hook inherits them. With GIT_DIR set git ignores the directory it is run in, so every call
+# below would answer for the checkout that committed instead of the repository it asks about.
+LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+             "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+             "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_INTERNAL_SUPER_PREFIX")
+
+
+def git_env() -> dict:
+    """The environment for semdex's git calls: this process's, without the variables that point git at a
+    repository. Each call names its repository by the directory it runs in."""
+    return {k: v for k, v in os.environ.items() if k not in LOCAL_ENV}
+
+
 def get_current_commit(repo_root: Path) -> str | None:
     """Get the current HEAD commit SHA."""
     try:
@@ -62,6 +79,7 @@ def get_current_commit(repo_root: Path) -> str | None:
             ["git", "rev-parse", "HEAD"],
             cwd=repo_root,
             capture_output=True,
+            env=git_env(),
             text=True,
             timeout=10,
         )
@@ -79,6 +97,7 @@ def is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
             ["git", "merge-base", "--is-ancestor", ancestor, descendant],
             cwd=repo_root,
             capture_output=True,
+            env=git_env(),
             timeout=10,
         )
         return result.returncode == 0
@@ -97,6 +116,7 @@ def get_changed_files(repo_root: Path, from_commit: str, to_commit: str = "HEAD"
             ["git", "diff", "--name-status", from_commit, to_commit],
             cwd=repo_root,
             capture_output=True,
+            env=git_env(),
             text=True,
             timeout=30,
         )
@@ -135,6 +155,7 @@ def is_git_repo(path: Path) -> bool:
             ["git", "rev-parse", "--git-dir"],
             cwd=path,
             capture_output=True,
+            env=git_env(),
             timeout=5,
         )
         return result.returncode == 0

@@ -7,7 +7,7 @@ from pathlib import Path
 import pathspec
 
 from semdex.config import SemdexConfig, DEFAULT_EXCLUDES, BINARY_EXTENSIONS
-from semdex.git import GitState, get_current_commit, is_ancestor, get_changed_files, is_git_repo
+from semdex.git import GitState, get_current_commit, is_ancestor, get_changed_files, is_git_repo, git_env
 
 
 def _discover_via_git(root: Path, config: SemdexConfig) -> list[Path] | None:
@@ -22,6 +22,7 @@ def _discover_via_git(root: Path, config: SemdexConfig) -> list[Path] | None:
             ["git", "ls-files", "-z"],
             cwd=root,
             capture_output=True,
+            env=git_env(),   # the repository at `root`, whatever GIT_DIR a hook exported
             timeout=30,
         )
         if result.returncode != 0:

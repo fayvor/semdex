@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import traceback
 from pathlib import Path
 
 import click
@@ -111,10 +112,9 @@ def init():
     # Save config
     config.save()
 
-    # Build initial index
+    # Build initial index (one indexer at a time: beside a running one, this leaves its request and goes on)
     click.echo("Building initial index...")
-    stats = index_project(root, config)
-    click.echo(f"Indexed {stats['files_indexed']} files ({stats['chunks_created']} chunks)")
+    _index_under_lock(root, config, "", False)
 
     # Install hook
     if (root / ".git").is_dir():
@@ -143,18 +143,18 @@ def init():
         click.echo("   Claude now has access to: search, related, summary tools")
 
 
-def _run_index(root: Path, config: SemdexConfig, request: str, force: bool) -> None:
-    """One index pass for `request` ("" for the whole project, else a file or directory), and its report."""
-    if force and not request:
+def _run_index(root: Path, config: SemdexConfig, target: str, force: bool) -> dict:
+    """One index pass for `target` ("" for the whole project, else a file or directory): its report, and its stats."""
+    if force and not target:
         # Full project + force: nuclear option - wipe and rebuild
         click.echo("Deleting existing index...")
         if config.db_path.exists():
             shutil.rmtree(config.db_path)
         click.echo("Rebuilding full index from scratch...")
         stats = index_project(root, config)
-    elif request:
+    elif target:
         # Specific file/dir: pass force flag to bypass mtime check
-        target_path = Path(request).resolve()
+        target_path = Path(target).resolve()
         if target_path.is_dir():
             click.echo(f"Indexing directory: {target_path}")
             stats = index_project(root, config, target_dir=target_path, force=force)
@@ -162,12 +162,9 @@ def _run_index(root: Path, config: SemdexConfig, request: str, force: bool) -> N
             if (target_path / ".git").is_dir() and target_path != root:
                 install_hook(target_path, controller_dir=root)
                 click.echo(f"Installed hook in {target_path.name} -> {root}")
-        elif target_path.is_file():
+        else:
             click.echo(f"Indexing file: {target_path}")
             stats = index_project(root, config, files=[target_path], force=force)
-        else:
-            click.echo(f"Error: {request} not found", err=True)
-            raise SystemExit(1)
     else:
         # Full project, no force: smart indexing
         click.echo("Rebuilding full index...")
@@ -181,46 +178,86 @@ def _run_index(root: Path, config: SemdexConfig, request: str, force: bool) -> N
         click.echo(f"Processed {stats['files_discovered']} files "
                    f"({skipped} skipped, {stats['files_indexed']} indexed, {deleted} deleted) [{method}]")
     click.echo(f"Indexed {stats['files_indexed']} files ({stats['chunks_created']} chunks)")
+    return stats
+
+
+def _drain(root: Path, config: SemdexConfig) -> tuple[int, bool]:
+    """Run the waiting index requests while this process holds the lock: (exit code, whether to stop here).
+
+    Each request is forgotten once it has been run. One that cannot be run (its path is gone, or indexing it
+    fails) is reported and forgotten too, and the others still run. An interrupted pass stops the indexer at once:
+    the requests it did not reach stay waiting. After lock.MAX_PASSES passes it stops as well."""
+    code = 0
+    for _ in range(lock.MAX_PASSES):
+        requests = lock.pending(config.semdex_dir)
+        if not requests:
+            return code, False
+        for request in requests:
+            if request.target and not Path(request.target).exists():
+                click.echo(f"Skipping {request.target}: it no longer exists", err=True)
+                lock.done(request)
+                continue
+            try:
+                stats = _run_index(root, config, request.target, request.force)
+            except Exception as e:                    # this request cannot be run; the others can
+                click.echo(f"Error indexing {request.target or 'the project'}: {e}", err=True)
+                click.echo(traceback.format_exc(), err=True)
+                lock.done(request)
+                code = 1
+                continue
+            lock.done(request)
+            if stats.get("interrupted"):
+                click.echo("Interrupted: stopping. Requests not reached stay waiting for the next index.", err=True)
+                return 130, True
+    return code, True                                 # the bound: what still waits is the next indexer's
+
+
+def _index_under_lock(root: Path, config: SemdexConfig, target: str, force: bool) -> int:
+    """Leave this request, then run every waiting request unless another indexer is running; the exit code.
+
+    At most one indexer runs for an index at a time (semdex.lock). When another is running it will find this
+    request: a holder looks for requests again after it lets go of the lock, as the loop below does."""
+    lock.add_pending(config.semdex_dir, target, force)
+    code = 0
+    while True:
+        held = lock.acquire(config.semdex_dir)
+        if held is None:
+            click.echo("Another semdex index is running for this project; it will pick this request up when it "
+                       "finishes its pass.")
+            return code
+        try:
+            code, stop = _drain(root, config)
+        finally:
+            lock.release(held)
+        # a request can land after the last look and before the release, from a process that then found the lock
+        # held and stood aside: look once more now that the lock is free
+        if stop or not lock.has_pending(config.semdex_dir):
+            return code
 
 
 @cli.command()
 @click.argument("target", required=False)
 @click.option("--force", is_flag=True, help="Force re-index (bypass mtime checks or rebuild from scratch)")
-def index(target, force):
+@click.pass_context
+def index(ctx, target, force):
     """Build or rebuild the semantic index.
 
-    At most one indexer runs for an index at a time (semdex.lock). One started while another runs leaves its
-    request for the running indexer, which picks it up before it exits, and stands aside.
+    At most one indexer runs for an index at a time. One started while another runs leaves its request (its target
+    and --force) for the running indexer, which picks it up before it exits, and stands aside.
     """
     root = _find_project_root()
     config = SemdexConfig.load(root)
     config.ensure_dirs()
     _ensure_gitignore(root)
 
-    request = str(Path(target).resolve()) if target else ""
-    held = lock.acquire(config.semdex_dir)
-    if held is None:
-        lock.add_pending(config.semdex_dir, request)
-        held = lock.acquire(config.semdex_dir)        # the running indexer may have finished just before the request landed
-        if held is None:
-            click.echo("Another semdex index is running for this project; it will pick this request up when it "
-                       "finishes its pass.")
-            return
-        todo, forced = lock.take_pending(config.semdex_dir), False
-    else:
-        todo, forced = [request], force
-    try:
-        for n in range(lock.MAX_PASSES):
-            for req in todo:
-                _run_index(root, config, req, forced)
-            forced = False                            # --force is this command's own request's, not a later one's
-            if n == lock.MAX_PASSES - 1:
-                break                                 # what arrived during the last pass stays for the next indexer
-            todo = lock.take_pending(config.semdex_dir)
-            if not todo:
-                break
-    finally:
-        lock.release(held)
+    request = ""
+    if target:
+        path = Path(target).resolve()
+        if not path.exists():                         # an error now, whether or not another indexer is running
+            click.echo(f"Error: {target} not found", err=True)
+            ctx.exit(1)
+        request = str(path)
+    ctx.exit(_index_under_lock(root, config, request, force))
 
 
 @cli.command()
