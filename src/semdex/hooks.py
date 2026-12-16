@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 import stat
 from pathlib import Path
 
@@ -7,26 +8,37 @@ HOOK_MARKER = "# --- semdex ---"
 HOOK_END_MARKER = "# --- semdex --- end"
 
 
-def _make_hook_script(controller_dir: Path | None = None) -> str:
+def _make_hook_script(controller_dir: Path | None = None, repo_root: Path | None = None) -> str:
     """Generate hook script content.
 
     Args:
         controller_dir: If set, this is an external repo that calls back to
                        the controller project's semdex. If None, this is the
                        main project.
+        repo_root: The external repo the hook is installed in (required with
+                  controller_dir): the path the hook asks the controller to index.
+
+    Both hooks start the indexer in the background at low priority. `semdex index`
+    lets one indexer run per index at a time (semdex.lock), so a rebase that fires
+    the hook once per commit runs one indexer, not one per commit.
     """
     if controller_dir:
-        # External repo: call semdex in controller dir, passing this repo's path
-        controller = str(controller_dir.resolve())
+        if repo_root is None:
+            raise ValueError("an external repo's hook names the repo it indexes: pass repo_root")
+        # External repo: run semdex in the controller, naming this repo. The repo's path is written here, not
+        # read with $(pwd): after the cd, $(pwd) is the controller, and the hook indexed the whole controller.
+        controller = shlex.quote(str(controller_dir.resolve()))
+        repo = shlex.quote(str(repo_root.resolve()))
         return f"""{HOOK_MARKER}
 # Re-index this external repo in the controller project's semdex
-cd "{controller}" && semdex index "$(pwd)" >> .claude/semdex/hook.log 2>&1 &
+cd {controller} && nice -n 10 semdex index {repo} >> .claude/semdex/hook.log 2>&1 &
 {HOOK_END_MARKER}"""
     else:
-        # Main project: index changed files
+        # Main project: `semdex index` with no target indexes what changed since the last indexed commit. (It took
+        # $(git diff HEAD~1 --name-only) until 2026-12-16: `index` has one target, so a commit of two files failed.)
         return f"""{HOOK_MARKER}
 # Incremental re-index after commit
-semdex index $(git diff HEAD~1 --name-only 2>/dev/null) >> .claude/semdex/hook.log 2>&1 &
+nice -n 10 semdex index >> .claude/semdex/hook.log 2>&1 &
 {HOOK_END_MARKER}"""
 
 
@@ -38,7 +50,7 @@ def install_hook(repo_root: Path, controller_dir: Path | None = None) -> None:
         controller_dir: If set, hook will call back to this project's semdex
     """
     hook_path = repo_root / ".git" / "hooks" / "post-commit"
-    hook_script = _make_hook_script(controller_dir)
+    hook_script = _make_hook_script(controller_dir, repo_root)
 
     if hook_path.exists():
         content = hook_path.read_text()

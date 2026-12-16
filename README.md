@@ -21,7 +21,7 @@ A semantic project indexer for Claude that builds a searchable, on-disk database
 - **LanceDB vector store**: Embedded vector database, zero config
 - **MCP server**: Claude Code calls semdex tools directly via the Model Context Protocol
 - **Smart chunking**: Tree-sitter-based splitting for large files (Python, JS, TS)
-- **Auto re-index**: Git post-commit hook keeps the index fresh
+- **Auto re-index**: Git post-commit hook keeps the index fresh, and one indexer runs per index at a time (a rebase of many commits starts one, not one per commit)
 - **Git-ignored**: Index is stored in `.claude/` and won't clutter your repository
 
 ## Installation

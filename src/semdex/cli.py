@@ -6,6 +6,7 @@ from pathlib import Path
 
 import click
 
+from semdex import lock
 from semdex.config import SemdexConfig
 from semdex.hooks import install_hook, uninstall_hook
 from semdex.indexer import index_project
@@ -142,26 +143,18 @@ def init():
         click.echo("   Claude now has access to: search, related, summary tools")
 
 
-@cli.command()
-@click.argument("target", required=False)
-@click.option("--force", is_flag=True, help="Force re-index (bypass mtime checks or rebuild from scratch)")
-def index(target, force):
-    """Build or rebuild the semantic index."""
-    root = _find_project_root()
-    config = SemdexConfig.load(root)
-    config.ensure_dirs()
-    _ensure_gitignore(root)
-
-    if force and not target:
+def _run_index(root: Path, config: SemdexConfig, request: str, force: bool) -> None:
+    """One index pass for `request` ("" for the whole project, else a file or directory), and its report."""
+    if force and not request:
         # Full project + force: nuclear option - wipe and rebuild
         click.echo("Deleting existing index...")
         if config.db_path.exists():
             shutil.rmtree(config.db_path)
         click.echo("Rebuilding full index from scratch...")
         stats = index_project(root, config)
-    elif target:
+    elif request:
         # Specific file/dir: pass force flag to bypass mtime check
-        target_path = Path(target).resolve()
+        target_path = Path(request).resolve()
         if target_path.is_dir():
             click.echo(f"Indexing directory: {target_path}")
             stats = index_project(root, config, target_dir=target_path, force=force)
@@ -173,7 +166,7 @@ def index(target, force):
             click.echo(f"Indexing file: {target_path}")
             stats = index_project(root, config, files=[target_path], force=force)
         else:
-            click.echo(f"Error: {target} not found", err=True)
+            click.echo(f"Error: {request} not found", err=True)
             raise SystemExit(1)
     else:
         # Full project, no force: smart indexing
@@ -188,6 +181,46 @@ def index(target, force):
         click.echo(f"Processed {stats['files_discovered']} files "
                    f"({skipped} skipped, {stats['files_indexed']} indexed, {deleted} deleted) [{method}]")
     click.echo(f"Indexed {stats['files_indexed']} files ({stats['chunks_created']} chunks)")
+
+
+@cli.command()
+@click.argument("target", required=False)
+@click.option("--force", is_flag=True, help="Force re-index (bypass mtime checks or rebuild from scratch)")
+def index(target, force):
+    """Build or rebuild the semantic index.
+
+    At most one indexer runs for an index at a time (semdex.lock). One started while another runs leaves its
+    request for the running indexer, which picks it up before it exits, and stands aside.
+    """
+    root = _find_project_root()
+    config = SemdexConfig.load(root)
+    config.ensure_dirs()
+    _ensure_gitignore(root)
+
+    request = str(Path(target).resolve()) if target else ""
+    held = lock.acquire(config.semdex_dir)
+    if held is None:
+        lock.add_pending(config.semdex_dir, request)
+        held = lock.acquire(config.semdex_dir)        # the running indexer may have finished just before the request landed
+        if held is None:
+            click.echo("Another semdex index is running for this project; it will pick this request up when it "
+                       "finishes its pass.")
+            return
+        todo, forced = lock.take_pending(config.semdex_dir), False
+    else:
+        todo, forced = [request], force
+    try:
+        for n in range(lock.MAX_PASSES):
+            for req in todo:
+                _run_index(root, config, req, forced)
+            forced = False                            # --force is this command's own request's, not a later one's
+            if n == lock.MAX_PASSES - 1:
+                break                                 # what arrived during the last pass stays for the next indexer
+            todo = lock.take_pending(config.semdex_dir)
+            if not todo:
+                break
+    finally:
+        lock.release(held)
 
 
 @cli.command()
